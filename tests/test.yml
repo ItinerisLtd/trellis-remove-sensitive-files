@@ -1,0 +1,383 @@
+---
+- name: Remove build and dependency files from Trellis releases
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  vars:
+    project_public_path: web
+    test_directories:
+      - vendor/composer
+      - vendor/acme/widget/src
+      - vendor/acme/widget/resources
+      - vendor/acme/widget/docs
+      - .github/workflows
+    test_theme_files:
+      - package.json
+      - yarn.lock
+      - composer.lock
+      - auth.json
+      - .npmrc
+      - .nvmrc
+      - CHANGELOG.md
+      - phpcs.xml.dist
+      - .phpcs.xml.dist
+      - bud.config.mjs
+      - .eslintrc.js
+    test_kept_files:
+      - composer.json
+      - theme.json
+      - style.css
+      - functions.php
+      - index.php
+      - screenshot.png
+      - vendor/composer/installed.php
+      - vendor/composer/autoload_real.php
+      - vendor/acme/widget/composer.json
+      - vendor/acme/widget/src/license.php
+      - vendor/acme/widget/src/Widget.php
+      - vendor/acme/widget/resources/data.json
+      - vendor/acme/widget/resources/license.twig
+      - vendor/acme/widget/resources/license.ts
+    test_removed_vendor_files:
+      - vendor/composer/LICENSE
+      - vendor/acme/widget/README.md
+      - vendor/acme/widget/docs/guide.MD
+      - vendor/acme/widget/LICENSE-MIT
+      - vendor/acme/widget/LICENSE.txt
+    test_removed_files: "{{ test_theme_files + test_removed_vendor_files + ['.github'] }}"
+    test_manifest_path: web/app/cache/acorn/framework/cache/packages.php
+  tasks:
+    - name: Create a temporary Trellis project
+      ansible.builtin.tempfile:
+        state: directory
+        suffix: trellis-remove-sensitive-files
+      register: test_root
+
+    - name: Create the directory for the WP-CLI stand-in
+      ansible.builtin.file:
+        path: "{{ test_root.path }}/bin"
+        state: directory
+        mode: '0755'
+
+    - name: Install a stand-in for WP-CLI
+      ansible.builtin.copy:
+        dest: "{{ test_root.path }}/bin/wp"
+        mode: '0755'
+        content: |
+          #!/bin/sh
+          echo "$*" >> "{{ test_root.path }}/wp.log"
+          if [ "$1" = acorn ]; then
+            if [ "${WP_STUB_WRITES_MANIFEST:-1}" = 1 ]; then
+              manifest="${WP_STUB_MANIFEST_PATH:-web/app/cache/acorn/framework/cache/packages.php}"
+              mkdir -p "$(dirname "$manifest")"
+              echo '<?php return [];' > "$manifest"
+            fi
+            exit "${WP_STUB_DISCOVER_RC:-0}"
+          fi
+          exit 0
+
+    - name: Acorn in the release root with two themes
+      block:
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/acorn"
+            test_themes: [sage, second]
+            test_has_acorn: true
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/acorn"
+
+        - name: Check the files, with installed.json gone
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/acorn"
+            test_themes: [sage, second]
+            test_should_keep_installed_json: false
+
+        - name: Read the WP-CLI calls
+          ansible.builtin.slurp:
+            src: "{{ test_root.path }}/wp.log"
+          register: test_wp_log
+
+        - name: Check the manifest was built once, with acorn package:discover
+          ansible.builtin.assert:
+            that:
+              - (test_wp_log.content | b64decode).splitlines() == ['acorn package:discover']
+            quiet: true
+
+        - name: Run the role tasks again on the same release
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/acorn"
+
+        - name: Read the WP-CLI calls again
+          ansible.builtin.slurp:
+            src: "{{ test_root.path }}/wp.log"
+          register: test_wp_log_again
+
+        - name: Check the second run did not call WP-CLI or change anything
+          ansible.builtin.assert:
+            that:
+              - test_wp_log_again.content == test_wp_log.content
+            quiet: true
+
+        - name: Check the files after the second run
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/acorn"
+            test_themes: [sage, second]
+            test_should_keep_installed_json: false
+
+    - name: Not installed yet keeps installed.json and skips Acorn
+      block:
+        - name: Reset the WP-CLI calls
+          ansible.builtin.copy:
+            content: ''
+            dest: "{{ test_root.path }}/wp.log"
+            mode: '0644'
+
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/not-installed"
+            test_themes: [sage]
+            test_has_acorn: true
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/not-installed"
+            test_wp_installed_rc: 1
+
+        - name: Check the files, with installed.json kept
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/not-installed"
+            test_themes: [sage]
+            test_should_keep_installed_json: true
+
+        - name: Read the WP-CLI calls
+          ansible.builtin.slurp:
+            src: "{{ test_root.path }}/wp.log"
+          register: test_wp_log_not_installed
+
+        - name: Check WP-CLI was not called
+          ansible.builtin.assert:
+            that:
+              - test_wp_log_not_installed.content | b64decode == ''
+            quiet: true
+
+    - name: A manifest that was not cached keeps installed.json and removes the rest
+      block:
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/no-manifest"
+            test_themes: [sage]
+            test_has_acorn: true
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/no-manifest"
+            test_env:
+              WP_STUB_WRITES_MANIFEST: '0'
+
+        - name: Check the files, with installed.json kept
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/no-manifest"
+            test_themes: [sage]
+            test_should_keep_installed_json: true
+
+        - name: Read the WP-CLI calls
+          ansible.builtin.slurp:
+            src: "{{ test_root.path }}/wp.log"
+          register: test_wp_log_no_manifest
+
+    - name: A failing acorn package:discover that cached the manifest still removes installed.json
+      block:
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/discover-fails"
+            test_themes: [sage]
+            test_has_acorn: true
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/discover-fails"
+            test_env:
+              WP_STUB_DISCOVER_RC: '1'
+
+        - name: Check the files, with installed.json gone
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/discover-fails"
+            test_themes: [sage]
+            test_should_keep_installed_json: false
+
+    - name: Without Acorn, installed.json is removed and WP-CLI is not called
+      block:
+        - name: Reset the WP-CLI calls
+          ansible.builtin.copy:
+            content: ''
+            dest: "{{ test_root.path }}/wp.log"
+            mode: '0644'
+
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/sage9"
+            test_themes: [sage]
+            test_has_acorn: false
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/sage9"
+
+        - name: Check the files, with installed.json gone
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/sage9"
+            test_themes: [sage]
+            test_should_keep_installed_json: false
+
+        - name: Read the WP-CLI calls
+          ansible.builtin.slurp:
+            src: "{{ test_root.path }}/wp.log"
+          register: test_wp_log_sage9
+
+        - name: Check WP-CLI was not called
+          ansible.builtin.assert:
+            that: test_wp_log_sage9.content | b64decode == ''
+            quiet: true
+
+    - name: The file list can be overridden
+      block:
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/override"
+            test_themes: [sage]
+            test_has_acorn: false
+
+        - name: Run the role tasks with a shorter list
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/override"
+            trellis_remove_sensitive_files_theme_files: [package.json]
+
+        - name: Stat an unlisted file and the listed one
+          ansible.builtin.stat:
+            path: "{{ test_root.path }}/releases/override/web/app/themes/sage/{{ item }}"
+          register: test_override_stats
+          loop: [package.json, yarn.lock]
+
+        - name: Check only the listed file was removed
+          ansible.builtin.assert:
+            that:
+              - not test_override_stats.results[0].stat.exists
+              - test_override_stats.results[1].stat.exists
+            quiet: true
+
+    - name: Acorn only inside a theme is detected
+      block:
+        - name: Reset the WP-CLI calls
+          ansible.builtin.copy:
+            content: ''
+            dest: "{{ test_root.path }}/wp.log"
+            mode: '0644'
+
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/theme-acorn"
+            test_themes: [sage, second]
+            test_has_acorn: false
+            test_acorn_theme: sage
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/theme-acorn"
+            test_env:
+              WP_STUB_MANIFEST_PATH: web/app/themes/sage/storage/framework/cache/packages.php
+
+        - name: Check the files, with installed.json gone
+          ansible.builtin.include_tasks: assert-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/theme-acorn"
+            test_themes: [sage, second]
+            test_should_keep_installed_json: false
+
+        - name: Read the WP-CLI calls
+          ansible.builtin.slurp:
+            src: "{{ test_root.path }}/wp.log"
+          register: test_wp_log_theme_acorn
+
+        - name: Check the manifest was built with acorn package:discover
+          ansible.builtin.assert:
+            that:
+              - (test_wp_log_theme_acorn.content | b64decode).splitlines() == ['acorn package:discover']
+            quiet: true
+
+    - name: Without the WordPress installed check the role stops
+      block:
+        - name: Build the release
+          ansible.builtin.include_tasks: build-release.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/no-check"
+            test_themes: [sage]
+            test_has_acorn: true
+
+        - name: Run the role tasks without wp_installed
+          ansible.builtin.include_tasks: ../tasks/main.yml  # noqa: no-relative-paths
+          vars:
+            deploy_helper:
+              new_release_path: "{{ test_root.path }}/releases/no-check"
+
+        - name: Fail the test, because the role did not stop
+          ansible.builtin.fail:
+            msg: The role should stop when wp_installed is not set.
+      rescue:
+        - name: Check the role stopped for the right reason
+          ansible.builtin.assert:
+            that:
+              - "'wp_installed is not set' in ansible_failed_result.msg"
+            quiet: true
+
+        - name: Check nothing was removed
+          ansible.builtin.stat:
+            path: "{{ test_root.path }}/releases/no-check/web/app/themes/sage/{{ item }}"
+          register: test_no_check_stats
+          loop: "{{ ['vendor/composer/installed.json', 'package.json', 'yarn.lock'] }}"
+
+        - name: Check the files are still there
+          ansible.builtin.assert:
+            that:
+              - test_no_check_stats.results | rejectattr('stat.exists') | list | length == 0
+            quiet: true
+
+    - name: A release without themes is left alone
+      block:
+        - name: Create an empty release
+          ansible.builtin.file:
+            path: "{{ test_root.path }}/releases/empty/web/app"
+            state: directory
+            mode: '0755'
+
+        - name: Run the role tasks
+          ansible.builtin.include_tasks: run-role.yml
+          vars:
+            test_release: "{{ test_root.path }}/releases/empty"
+
+    - name: Remove the temporary project
+      ansible.builtin.file:
+        path: "{{ test_root.path }}"
+        state: absent

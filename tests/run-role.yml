@@ -1,0 +1,11 @@
+---
+- name: Run the role tasks with the WP-CLI stand-in on the path
+  environment: "{{ {'PATH': test_root.path + '/bin:' + lookup('env', 'PATH')} | combine(test_env | default({})) }}"
+  block:
+    - name: Include the role tasks
+      ansible.builtin.include_tasks: ../tasks/main.yml  # noqa: no-relative-paths
+      vars:
+        deploy_helper:
+          new_release_path: "{{ test_release }}"
+        wp_installed:
+          rc: "{{ test_wp_installed_rc | default(0) }}"

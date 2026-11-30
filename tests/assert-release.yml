@@ -1,0 +1,41 @@
+---
+- name: Stat the files that must stay
+  ansible.builtin.stat:
+    path: "{{ test_release }}/web/app/themes/{{ item.0 }}/{{ item.1 }}"
+  register: test_kept_stats
+  loop: "{{ test_themes | product(test_kept_files) | list }}"
+  loop_control:
+    label: "{{ item.0 }}/{{ item.1 }}"
+
+- name: Stat the files that must go
+  ansible.builtin.stat:
+    path: "{{ test_release }}/web/app/themes/{{ item.0 }}/{{ item.1 }}"
+  register: test_removed_stats
+  loop: "{{ test_themes | product(test_removed_files) | list }}"
+  loop_control:
+    label: "{{ item.0 }}/{{ item.1 }}"
+
+- name: Stat installed.json
+  ansible.builtin.stat:
+    path: "{{ test_release }}/web/app/themes/{{ item }}/vendor/composer/installed.json"
+  register: test_installed_stats
+  loop: "{{ test_themes }}"
+
+- name: Check the kept and removed files
+  ansible.builtin.assert:
+    that:
+      - test_kept_stats.results | rejectattr('stat.exists') | list | length == 0
+      - test_removed_stats.results | selectattr('stat.exists') | list | length == 0
+    quiet: true
+
+- name: Check installed.json is gone from every theme
+  ansible.builtin.assert:
+    that: test_installed_stats.results | selectattr('stat.exists') | list | length == 0
+    quiet: true
+  when: not test_should_keep_installed_json
+
+- name: Check installed.json is kept in every theme
+  ansible.builtin.assert:
+    that: test_installed_stats.results | rejectattr('stat.exists') | list | length == 0
+    quiet: true
+  when: test_should_keep_installed_json

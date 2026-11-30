@@ -1,0 +1,20 @@
+---
+galaxy_info:
+  namespace: itinerisltd
+  role_name: trellis_remove_sensitive_files
+  author: Lee Hanbury-Pickett
+  description: Remove publicly readable build and dependency files from Trellis releases during deploy
+  company: ItinerisLtd
+  license: MIT
+  min_ansible_version: '2.10'
+  platforms:
+    - name: Ubuntu
+      versions:
+        - all
+  galaxy_tags:
+    - acorn
+    - sage
+    - security
+    - trellis
+    - wordpress
+dependencies: []
