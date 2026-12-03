@@ -1,0 +1,35 @@
+---
+- name: Create the theme directories
+  ansible.builtin.file:
+    path: "{{ test_release }}/web/app/themes/{{ item.0 }}/{{ item.1 }}"
+    state: directory
+    mode: '0755'
+  loop: "{{ test_themes | product(test_directories) | list }}"
+  loop_control:
+    label: "{{ item.0 }}/{{ item.1 }}"
+
+- name: Create the theme files
+  ansible.builtin.copy:
+    content: "{{ item.1 }}\n"
+    dest: "{{ test_release }}/web/app/themes/{{ item.0 }}/{{ item.1 }}"
+    mode: '0644'
+  loop: >-
+    {{ test_themes
+    | product(test_theme_files + test_kept_files + test_removed_vendor_files + ['vendor/composer/installed.json', '.github/workflows/ci.yml'])
+    | list }}
+  loop_control:
+    label: "{{ item.0 }}/{{ item.1 }}"
+
+- name: Install Acorn inside a theme
+  ansible.builtin.file:
+    path: "{{ test_release }}/web/app/themes/{{ test_acorn_theme }}/vendor/roots/acorn"
+    state: directory
+    mode: '0755'
+  when: test_acorn_theme | default('') | length > 0
+
+- name: Install Acorn in the release root
+  ansible.builtin.file:
+    path: "{{ test_release }}/vendor/roots/acorn"
+    state: directory
+    mode: '0755'
+  when: test_has_acorn

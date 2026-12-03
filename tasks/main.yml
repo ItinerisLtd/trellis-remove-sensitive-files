@@ -1,0 +1,170 @@
+---
+# Removes build and dependency files from every theme in the new release, so the web server never serves them.
+#
+# Acorn builds its package manifest from each theme's `vendor/composer/installed.json` and caches it.
+# Without that file the cached manifest silently loses service providers.
+# So the role builds the manifest while the file still exists, and removes the file only if the manifest was cached.
+# It never deletes the theme `composer.json`, which Acorn also reads.
+#
+# It runs in the `deploy_finalize_after` hook, so WordPress boots against the live release as it does for any request.
+# `wp_installed` comes from `roles/deploy/hooks/finalize-before.yml`, which stays in `deploy_finalize_before`.
+- name: Stop when the WordPress installed check has not run
+  ansible.builtin.assert:
+    that: wp_installed is defined
+    fail_msg: >-
+      wp_installed is not set.
+      Keep roles/deploy/hooks/finalize-before.yml in deploy_finalize_before,
+      because that hook runs the WordPress installed check.
+    quiet: true
+
+- name: Find the themes in the new release
+  ansible.builtin.find:
+    paths: "{{ deploy_helper.new_release_path }}/{{ project_public_path }}/app/themes"
+    file_type: directory
+    recurse: false
+  register: trellis_remove_sensitive_files_themes
+
+- name: Remove build and dependency files from the themes
+  when: trellis_remove_sensitive_files_themes.matched > 0
+  vars:
+    trellis_remove_sensitive_files_default_files:
+      - package.json
+      - package-lock.json
+      - yarn.lock
+      - composer.lock
+      - auth.json
+      - .npmrc
+      - phpcs.xml*
+      - .phpcs.xml*
+      - CHANGELOG.md
+      - README.md
+      - LICENSE.md
+      - CODE_OF_CONDUCT.md
+      - .travis.yml
+      - .github
+      - jsconfig.json
+      - bud.config.*
+      - tailwind.config.*
+      - .eslintrc*
+      - .prettierrc*
+      - .stylelintrc*
+      - .editorconfig
+      - .gitattributes
+      - .nvmrc
+      - .bladeformatterrc
+      - .budfiles
+      - .cache-loader
+    trellis_remove_sensitive_files_default_vendor_patterns:
+      - '(?i)^.+\.md$'
+      - '(?i)^licen[cs]e([-_][a-z0-9_-]+)?(\.(txt|md|markdown))?$'
+    trellis_remove_sensitive_files_files: "{{ trellis_remove_sensitive_files_theme_files | default(trellis_remove_sensitive_files_default_files, true) }}"
+    trellis_remove_sensitive_files_vendor_patterns: >-
+      {{ trellis_remove_sensitive_files_theme_vendor_patterns | default(trellis_remove_sensitive_files_default_vendor_patterns, true) }}
+    trellis_remove_sensitive_files_theme_paths: "{{ trellis_remove_sensitive_files_themes.files | map(attribute='path') | list }}"
+    trellis_remove_sensitive_files_release_path: "{{ deploy_helper.new_release_path }}"
+    trellis_remove_sensitive_files_is_wp_installed: "{{ wp_installed.rc == 0 }}"
+    trellis_remove_sensitive_files_needs_manifest: >-
+      {{ trellis_remove_sensitive_files_installed_files | length > 0
+      and (trellis_remove_sensitive_files_acorn_root.stat.exists
+      or trellis_remove_sensitive_files_acorn_theme_stats.results | selectattr('stat.exists') | list | length > 0) }}
+    trellis_remove_sensitive_files_manifest_paths: >-
+      {{ [deploy_helper.new_release_path + '/' + project_public_path + '/app/cache/acorn/framework/cache/packages.php']
+      + (trellis_remove_sensitive_files_theme_paths | map('regex_replace', '$', '/storage/framework/cache/packages.php') | list) }}
+    trellis_remove_sensitive_files_has_manifest: >-
+      {{ (trellis_remove_sensitive_files_manifest_stats | default({'results': []})).results
+      | selectattr('stat.exists') | list | length > 0 }}
+    trellis_remove_sensitive_files_installed_files: >-
+      {{ trellis_remove_sensitive_files_installed_stats.results | selectattr('stat.exists') | map(attribute='stat.path') | list }}
+  block:
+    - name: Check which themes have a vendor directory
+      ansible.builtin.stat:
+        path: "{{ item }}/vendor"
+      register: trellis_remove_sensitive_files_vendor_stats
+      loop: "{{ trellis_remove_sensitive_files_theme_paths }}"
+
+    - name: Check which themes have a Composer installed.json
+      ansible.builtin.stat:
+        path: "{{ item }}/vendor/composer/installed.json"
+      register: trellis_remove_sensitive_files_installed_stats
+      loop: "{{ trellis_remove_sensitive_files_theme_paths }}"
+
+    - name: Check which themes have Acorn installed
+      ansible.builtin.stat:
+        path: "{{ item }}/vendor/roots/acorn"
+      register: trellis_remove_sensitive_files_acorn_theme_stats
+      loop: "{{ trellis_remove_sensitive_files_theme_paths }}"
+
+    - name: Check for Acorn in the release root
+      ansible.builtin.stat:
+        path: "{{ trellis_remove_sensitive_files_release_path }}/vendor/roots/acorn"
+      register: trellis_remove_sensitive_files_acorn_root
+
+    - name: Cache the Acorn package manifest before installed.json is removed
+      when: trellis_remove_sensitive_files_needs_manifest
+      block:
+        - name: Warn that installed.json is kept until WordPress is installed
+          ansible.builtin.debug:
+            msg: >-
+              WARNING: WordPress is not installed yet, so Acorn cannot cache its package manifest.
+              vendor/composer/installed.json stays in this release and is publicly readable until the next deploy.
+          when: not trellis_remove_sensitive_files_is_wp_installed
+
+        - name: Build the Acorn package manifest
+          when: trellis_remove_sensitive_files_is_wp_installed
+          block:
+            - name: Run acorn package:discover
+              ansible.builtin.command: wp acorn package:discover
+              args:
+                chdir: "{{ trellis_remove_sensitive_files_release_path }}"
+              register: trellis_remove_sensitive_files_discover
+              changed_when: trellis_remove_sensitive_files_discover.rc == 0
+              failed_when: false
+
+            - name: Check for the cached package manifest
+              ansible.builtin.stat:
+                path: "{{ item }}"
+              register: trellis_remove_sensitive_files_manifest_stats
+              loop: "{{ trellis_remove_sensitive_files_manifest_paths }}"
+
+            - name: Warn that installed.json is kept because the package manifest was not cached
+              ansible.builtin.debug:
+                msg: >-
+                  WARNING: Acorn did not cache its package manifest in web/app/cache/acorn or in a theme's storage directory.
+                  It may not be active on the default site.
+                  vendor/composer/installed.json stays in this release and is publicly readable.
+              when: not trellis_remove_sensitive_files_has_manifest
+
+    - name: Decide whether installed.json must stay
+      ansible.builtin.set_fact:
+        trellis_remove_sensitive_files_should_keep_installed: >-
+          {{ trellis_remove_sensitive_files_needs_manifest
+          and (not trellis_remove_sensitive_files_is_wp_installed
+          or not trellis_remove_sensitive_files_has_manifest) }}
+
+    - name: Find the files to remove from the theme roots
+      ansible.builtin.find:
+        paths: "{{ trellis_remove_sensitive_files_theme_paths }}"
+        patterns: "{{ trellis_remove_sensitive_files_files }}"
+        file_type: any
+        hidden: true
+        recurse: false
+      register: trellis_remove_sensitive_files_root_files
+
+    - name: Find documentation and licence files in the theme vendor directories
+      ansible.builtin.find:
+        paths: "{{ trellis_remove_sensitive_files_vendor_stats.results | selectattr('stat.exists') | map(attribute='stat.path') | list }}"
+        patterns: "{{ trellis_remove_sensitive_files_vendor_patterns }}"
+        use_regex: true
+        file_type: file
+        hidden: true
+        recurse: true
+      register: trellis_remove_sensitive_files_vendor_files
+
+    - name: Remove the files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop: >-
+        {{ (trellis_remove_sensitive_files_root_files.files | map(attribute='path') | list)
+        + (trellis_remove_sensitive_files_vendor_files.files | map(attribute='path') | list)
+        + ([] if trellis_remove_sensitive_files_should_keep_installed else trellis_remove_sensitive_files_installed_files) }}
